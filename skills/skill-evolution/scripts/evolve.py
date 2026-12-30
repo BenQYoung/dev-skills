@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from functools import lru_cache
 from pathlib import Path
 
 HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
@@ -32,8 +34,45 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+@lru_cache(maxsize=1)
+def darwin_fields():
+    """复用已安装的 Darwin 元数据读取器，仅解析名称，不执行目标插件。"""
+    spec = importlib.util.spec_from_file_location("darwin_metadata", DARWIN)
+    require(spec and spec.loader, "找不到 Darwin 元数据读取器")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def nested_paths(name):
+    """限定个人目录下一层 subskills，排除系统目录、隐藏项与符号链接。"""
+    for path in (HOME / "skills").glob("*/subskills/*/SKILL.md"):
+        if any(
+            part.startswith(".") for part in path.relative_to(HOME / "skills").parts
+        ):
+            continue
+        if not path.is_file() or path.resolve() != path:
+            continue
+        reader = darwin_fields()
+        meta, _ = reader.split_frontmatter(
+            path.read_text(encoding="utf-8", errors="replace")
+        )
+        if meta and reader.read_field(meta, "name") == name:
+            yield path
+
+
+def contents(folder):
+    """跨来源同名缓存必须连同附带文件一致，不能只比较入口文档。"""
+    result = {}
+    for file in folder.rglob("*"):
+        require(not file.is_symlink(), "缓存含链接，无法判断副本是否相同")
+        if file.is_file():
+            result[file.relative_to(folder)] = digest(file.read_bytes())
+    return result
+
+
 def target(name):
-    """仅允许个人目录或明确带插件名的缓存目录，拒绝歧义和链接。"""
+    """解析个人、嵌套和插件命令入口，拒绝路径穿越、链接及歧义版本。"""
     parts = name.split(":")
     require(
         len(parts) <= 2
@@ -42,16 +81,35 @@ def target(name):
         "目标名称不允许",
     )
     if len(parts) == 1:
-        folder = HOME / "skills" / name
+        direct = HOME / "skills" / name / "SKILL.md"
+        matches = ([direct] if direct.is_file() else []) + list(nested_paths(name))
+        require(len(matches) == 1, "个人 Skill 不存在或名称重复")
     else:
-        matches = list(
-            (HOME / "plugins/cache").glob(f"*/{parts[0]}/*/skills/{parts[1]}/SKILL.md")
+        root = HOME / "plugins/cache"
+        matches = sorted(
+            path
+            for sub in ("skills", ".codex-plugin/migrated-command-skills")
+            for path in root.glob(f"*/{parts[0]}/*/{sub}/{parts[1]}/SKILL.md")
         )
-        require(len(matches) == 1, "插件不存在或有多个版本，需人工核对")
-        folder = matches[0].parent
-    path = folder / "SKILL.md"
-    require(path.is_file() and path.resolve() == path, "目标不存在或是链接")
-    return path
+    require(
+        matches and all(p.is_file() and p.resolve() == p for p in matches),
+        "目标不存在或是链接",
+    )
+    if len(matches) > 1:
+        # 只合并同版本同布局的完全相同副本，优先选择已安装的远程精选来源。
+        require(
+            len({p.relative_to(root).parts[1:] for p in matches}) == 1,
+            "插件有多个版本或入口，需人工核对",
+        )
+        first = contents(matches[0].parent)
+        require(
+            all(contents(p.parent) == first for p in matches[1:]),
+            "插件副本内容不同，需人工核对",
+        )
+        matches.sort(
+            key=lambda p: p.relative_to(root).parts[0] != "openai-curated-remote"
+        )
+    return matches[0]
 
 
 def safe_text(value):
@@ -164,6 +222,18 @@ def start(db, name, topic, tests, rule):
 
     shutil.copytree(path.parent, copy, ignore=ignore)
     doc = copy / "SKILL.md"
+    # 嵌套 Skill 常引用套件根目录的图例或说明。仅补齐入口直接引用的文件。
+    if path.parent.parent.name == "subskills":
+        suite = path.parents[2]
+        for rel in set(darwin_fields().REF_PATH.findall(doc.read_text())):
+            source = suite / rel
+            dest = copy / rel
+            if ".." in Path(rel).parts or dest.exists() or not source.is_file():
+                continue
+            if source.resolve() != source or ignore(source.parent, [source.name]):
+                continue
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copy2(source, dest)
     base = digest(doc.read_bytes())
     for old in active(db, name):
         doc.write_bytes(doc.read_bytes() + addition(old))
@@ -233,7 +303,7 @@ def transition(db, action, key):
         require(before.read_bytes() == baseline, "原始快照不一致")
         updated = baseline + addition(rule)
         if action == "candidate":
-            (job / path.parent.name / "SKILL.md").write_bytes(updated)
+            (job / name.split(":")[-1] / "SKILL.md").write_bytes(updated)
             return
         require((work / "s1/SKILL.md").read_bytes() == updated, "候选与冻结规则不一致")
 
@@ -248,7 +318,11 @@ def transition(db, action, key):
 
         require(files("s0") == files("s1"), "两版附带文件不同")
         verify(work, read(job / "cases.json"))
-        if ":" in name or any((p / ".git").exists() for p in path.parents):
+        if (
+            ":" in name
+            or path.parent.parent.name == "subskills"
+            or any((p / ".git").exists() for p in path.parents)
+        ):
             state = "overlay"
         else:
             replace(path, updated, original)
