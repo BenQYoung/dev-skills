@@ -1,0 +1,4 @@
+interface:
+  display_name: "Poteto 实证开发"
+  short_description: "从复现问题到真实路径验收，用可重复的检查防止同类缺陷复发"
+  default_prompt: "用 $poteto-dev 修复当前问题，先复现，再验证用户路径并列出剩余风险。"

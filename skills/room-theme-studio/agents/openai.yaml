@@ -1,0 +1,4 @@
+interface:
+  display_name: "小屋与角色工作室"
+  short_description: "生成小屋、可换装人物与宠物，交付预览编辑器、名称 ID 数据与轻量资源包"
+  default_prompt: "使用 $room-theme-studio 制作协调的小屋、可换装人物或宠物形象，按本次需求交付独立素材、可运行编辑器、可编辑 JSON 与轻量资源包。"

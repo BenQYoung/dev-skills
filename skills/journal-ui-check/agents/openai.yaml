@@ -1,0 +1,4 @@
+interface:
+  display_name: "手账 UI 还原与验收"
+  short_description: "核对手账 Android、Figma 和 Flutter 的页面状态、资源与交互差异"
+  default_prompt: "用 $journal-ui-check 只读检查南风书架的手机和 Pad 布局，列出证据和待验证项。"

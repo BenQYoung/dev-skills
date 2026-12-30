@@ -1,0 +1,4 @@
+interface:
+  display_name: "移动端 PRD"
+  short_description: "用中文新建、整理、逆向和迭代移动端需求文档，关联页面、规则与验收场景"
+  default_prompt: "使用 $mobile-prd 根据现有材料选择模式，编写中文移动端 PRD，标出依据、待确认项和验收场景。"

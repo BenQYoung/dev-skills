@@ -1,0 +1,13 @@
+interface:
+  display_name: 手帐贴画模板
+  short_description: 制作手帐主题贴画、拆出透明图层，并交付 Figma 画板和高清素材包
+  default_prompt: 用 $journal-sticker-template 做一套海边假日主题贴画。
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

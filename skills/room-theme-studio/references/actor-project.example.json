@@ -1,0 +1,170 @@
+{
+  "schemaVersion": "1.0",
+  "projectType": "actor-wardrobe",
+  "exampleOnly": true,
+  "actors": [
+    {
+      "id": "human-01",
+      "kind": "human",
+      "name": "人物基模示例",
+      "speciesId": null,
+      "rigId": "human-front-v1",
+      "canvas": {
+        "width": 512,
+        "height": 768
+      },
+      "anchor": {
+        "x": 256,
+        "y": 736
+      },
+      "anchors": {
+        "head": {
+          "x": 256,
+          "y": 160
+        }
+      },
+      "renderOrder": [
+        "backHair",
+        "body",
+        "bottom",
+        "shoes",
+        "top",
+        "dress",
+        "frontHair",
+        "headwear",
+        "bag"
+      ],
+      "baseLayers": [
+        {
+          "id": "body",
+          "orderKey": "body",
+          "path": "assets/example-human-base.webp",
+          "x": 0,
+          "y": 0,
+          "width": 512,
+          "height": 768,
+          "pixelWidth": 512,
+          "pixelHeight": 768
+        }
+      ],
+      "variants": [],
+      "defaultEquipment": {
+        "top": null,
+        "bottom": null,
+        "shoes": null,
+        "hair": null,
+        "headwear": null,
+        "dress": null,
+        "bag": null
+      }
+    },
+    {
+      "id": "pet-cat-01",
+      "kind": "pet",
+      "name": "猫咪基模示例",
+      "speciesId": "cat",
+      "rigId": "cat-front-v1",
+      "canvas": {
+        "width": 512,
+        "height": 512
+      },
+      "anchor": {
+        "x": 256,
+        "y": 480
+      },
+      "anchors": {},
+      "renderOrder": [
+        "body",
+        "clothing",
+        "facewear",
+        "headwear",
+        "bag"
+      ],
+      "baseLayers": [
+        {
+          "id": "cat-body",
+          "orderKey": "body",
+          "path": "assets/example-cat-base.webp",
+          "x": 0,
+          "y": 0,
+          "width": 512,
+          "height": 512,
+          "pixelWidth": 512,
+          "pixelHeight": 512
+        }
+      ],
+      "variants": [],
+      "defaultEquipment": {
+        "clothing": null,
+        "headwear": null,
+        "facewear": null,
+        "bag": null
+      }
+    }
+  ],
+  "materials": [
+    {
+      "materialId": "示例蓝色上衣",
+      "name": "示例蓝色上衣",
+      "categoryId": 181,
+      "slot": "top",
+      "compatibleRigIds": [
+        "human-front-v1"
+      ],
+      "layers": [
+        {
+          "id": "blue-top",
+          "orderKey": "top",
+          "path": "assets/example-blue-top.webp",
+          "x": 0,
+          "y": 0,
+          "width": 512,
+          "height": 768,
+          "pixelWidth": 512,
+          "pixelHeight": 768
+        }
+      ]
+    }
+  ],
+  "presets": [
+    {
+      "id": "outfit-01",
+      "name": "示例穿搭",
+      "actorId": "human-01",
+      "rigId": "human-front-v1",
+      "categoryId": 187,
+      "equipment": {
+        "top": "示例蓝色上衣",
+        "bottom": null,
+        "shoes": null,
+        "hair": null,
+        "headwear": null,
+        "dress": null,
+        "bag": null
+      }
+    }
+  ],
+  "instances": [
+    {
+      "id": "person-instance-01",
+      "actorId": "human-01",
+      "variantId": null,
+      "equipment": {
+        "top": "示例蓝色上衣",
+        "bottom": null,
+        "shoes": null,
+        "hair": null,
+        "headwear": null,
+        "dress": null,
+        "bag": null
+      },
+      "placement": {
+        "sceneId": null,
+        "footX": 1800,
+        "footY": 1300,
+        "scale": 0.5,
+        "flipX": false
+      }
+    }
+  ]
+}

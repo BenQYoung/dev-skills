@@ -1,0 +1,4 @@
+interface:
+  display_name: "模型制作与前端ZIP打包"
+  short_description: "将已有3D模型或提示词、图片和视频参考制作成带材质交互的前端ZIP包"
+  default_prompt: "使用 $reference-to-doll-3d 优先复用我提供的3D模型，结合提示词、截图或视频配置材质交互，生成前端可加载的ZIP。"

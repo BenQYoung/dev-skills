@@ -1,0 +1,4 @@
+interface:
+  display_name: "设计图转三维玩偶"
+  short_description: "按二维参考制作带贴图三维玩偶，校验外观、交互形态并打包前端资源"
+  default_prompt: "使用 $photo-to-doll-3d 按附图制作高还原度三维玩偶，保留造型与材质，制作按压形态并输出前端需要的 GLB 和 ZIP。"
