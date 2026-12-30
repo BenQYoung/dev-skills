@@ -12,6 +12,7 @@
 | [poteto-dev](skills/poteto-dev/SKILL.md) | 基于证据的开发、排错与交付流程 |
 | [reference-to-doll-3d](skills/reference-to-doll-3d/SKILL.md) | 从模型、视频或参考图制作并打包 3D 玩偶 |
 | [room-theme-studio](skills/room-theme-studio/SKILL.md) | 手帐小屋、换装角色、宠物与预览编辑器 |
+| [skill-evolution](skills/skill-evolution/SKILL.md) | 记录开发纠正、复盘和维护 Skill |
 
 ## 使用方法
 

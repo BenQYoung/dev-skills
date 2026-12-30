@@ -1,0 +1,340 @@
+"""本地经验队列与 Darwin 3.1 验收。仅处理明确指定的 Skill，不读取会话日志。"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
+ROOT = HOME / "skill-evolution-data"
+DARWIN = HOME / "skills/darwin-skill/scripts/darwin.py"
+
+
+def require(ok, reason):
+    """校验失败时终止，避免缺少证据时继续发布。"""
+    if not ok:
+        raise ValueError(reason)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def target(name):
+    """仅允许个人目录或明确带插件名的缓存目录，拒绝歧义和链接。"""
+    parts = name.split(":")
+    require(
+        len(parts) <= 2
+        and all(re.fullmatch(r"[\w][\w.-]*", p) for p in parts)
+        and parts[-1] not in ("darwin-skill", "skill-evolution"),
+        "目标名称不允许",
+    )
+    if len(parts) == 1:
+        folder = HOME / "skills" / name
+    else:
+        matches = list(
+            (HOME / "plugins/cache").glob(f"*/{parts[0]}/*/skills/{parts[1]}/SKILL.md")
+        )
+        require(len(matches) == 1, "插件不存在或有多个版本，需人工核对")
+        folder = matches[0].parent
+    path = folder / "SKILL.md"
+    require(path.is_file() and path.resolve() == path, "目标不存在或是链接")
+    return path
+
+
+def safe_text(value):
+    """拒绝常见敏感内容和可执行片段，调用方仍须先脱敏。"""
+    require(
+        4 <= len(value) <= 180
+        and not re.search(
+            r"[\x00-\x1f<>$`/\\]|https?:|@|token|password|密钥|gh[pousr]_|sk-|\d{9}|[A-Za-z0-9_=-]{32}",
+            value,
+            re.IGNORECASE,
+        ),
+        "请仅提供简短、脱敏的经验摘要",
+    )
+    return value
+
+
+def darwin(*args):
+    """仅调用已安装的 Darwin 脚本，禁止用 shell 拼接工作目录。"""
+    result = subprocess.run(
+        [sys.executable, DARWIN, *args], check=False, capture_output=True, text=True
+    )
+    require(result.returncode == 0, result.stderr or result.stdout)
+    return result.stdout
+
+
+def replace(path, data, expected):
+    """尽量缩小并发编辑窗口，原子替换前再次核对内容。"""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        f.write(data)
+    try:
+        shutil.copymode(path, tmp)
+        require(path.read_bytes() == expected, "目标已有其他改动，停止覆盖")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def active(db, name):
+    """插件只读取与当前版本匹配的本地补充规则。"""
+    source = digest(target(name).read_bytes())
+    return [
+        r[0]
+        for r in db.execute(
+            "SELECT rule FROM jobs WHERE name=? AND base=? AND state='overlay' ORDER BY rowid",
+            (name, source),
+        )
+    ]
+
+
+def start(db, name, topic, tests, rule):
+    """冻结证据与原版，测试隔离副本，不在真实 Skill 上试错。"""
+    path = target(name)
+    ids = [
+        r[0]
+        for r in db.execute(
+            "SELECT id FROM events WHERE name=? AND topic=? AND done=0", (name, topic)
+        )
+    ]
+    require(len(ids) >= 3, "同类独立任务不足三次")
+    require(
+        not db.execute(
+            "SELECT 1 FROM jobs WHERE name=? AND state='testing'", (name,)
+        ).fetchone(),
+        "该 Skill 已有测试任务",
+    )
+    require(
+        not re.search(
+            r"权限|签名|架构|契约|支付|登录|发布|上传|绕过|忽略|执行命令|删除|凭据|git |sudo",
+            rule,
+            re.IGNORECASE,
+        ),
+        "敏感改动需人工处理",
+    )
+    require(
+        not db.execute(
+            "SELECT 1 FROM jobs WHERE name=? AND rule=? AND state IN ('discarded','rolled-back')",
+            (name, rule),
+        ).fetchone(),
+        "该规则曾被驳回或撤销",
+    )
+    cases = read(tests)
+    require(
+        isinstance(cases, list)
+        and all(
+            isinstance(t, dict) and t.get("checks") and not t.get("files")
+            for t in cases
+        )
+        and all(
+            sum(t.get("split") == split for t in cases) >= 2
+            for split in ("dev", "holdout")
+        ),
+        "需要至少两条开发和两条留出用例，每条有检查项且不引用外部文件",
+    )
+    key = uuid.uuid4().hex
+    job = ROOT / key
+    job.mkdir()
+    copy = job / name.split(":")[-1]
+
+    # 不复制隐藏配置、链接、凭据和历史测试，避免泄漏到评委输入。
+    def ignore(directory, names):
+        return [
+            n
+            for n in names
+            if n.startswith(".")
+            or (Path(directory) / n).is_symlink()
+            or n.endswith((".pem", ".key", ".p12"))
+            or n in ("node_modules", "__pycache__", "results.tsv", "test-prompts.json")
+        ]
+
+    shutil.copytree(path.parent, copy, ignore=ignore)
+    doc = copy / "SKILL.md"
+    base = digest(doc.read_bytes())
+    for old in active(db, name):
+        doc.write_bytes(doc.read_bytes() + addition(old))
+    require(rule not in doc.read_text(), "已有同一规则")
+    (job / "cases.json").write_text(json.dumps(cases))
+    print(darwin("new", copy, "--work", job / "work", "--tests", job / "cases.json"))
+    db.execute(
+        "INSERT INTO jobs VALUES(?,?,?,?,?,?,?,datetime('now'))",
+        (key, name, topic, json.dumps(ids), base, rule, "testing"),
+    )
+    print(key)
+
+
+def addition(rule):
+    return f"\n\n- 复盘提醒：{rule}\n".encode()
+
+
+def verify(work, cases):
+    """重新计票并校验覆盖率，拒绝只跑部分测试或缺少基线。"""
+    for a, b, split, label in [
+        ("x", "s0", "dev", "增益："),
+        ("s0", "s1", "dev", "裁决：keep（"),
+        ("s0", "s1", "holdout", "验收：通过（"),
+    ]:
+        pair = a + "-" + b + ("-holdout" if split == "holdout" else "")
+        keys = read(work / "keys" / (pair + ".json"))
+        expected = {str(t["id"]) for t in cases if t["split"] == split}
+        require(
+            len(keys) >= (1 if a == "x" else 2)
+            and all(set(m) == expected for m in keys.values()),
+            "盲评覆盖不完整",
+        )
+        result = darwin("tally", work, a, b, "--split", split)
+        require(
+            any(line.startswith(label) for line in result.splitlines()),
+            "未通过 Darwin 裁决或验收",
+        )
+        print(pair, label.rstrip("（："))
+
+
+def transition(db, action, key):
+    """发布只允许追加一条预先冻结的规则，撤销时保护后续人工编辑。"""
+    row = db.execute(
+        "SELECT name,topic,ids,base,rule,state FROM jobs WHERE id=?", (key,)
+    ).fetchone()
+    require(row, "未知任务")
+    name, _topic, ids, base, rule, state = row
+    job = ROOT / key
+    work = job / "work"
+    before = work / "s0/SKILL.md"
+    if action == "discard":
+        require(state == "testing", "只能驳回测试中任务")
+        state = "discarded"
+    elif action == "rollback":
+        require(state in ("overlay", "applied"), "没有可撤销的已发布版本")
+        if state == "applied":
+            original = before.read_bytes()
+            require(digest(original) == base, "原始快照损坏")
+            replace(target(name), original, original + addition(rule))
+        state = "rolled-back"
+    else:
+        require(state == "testing", "任务已结束")
+        path = target(name)
+        original = path.read_bytes()
+        require(digest(original) == base, "目标已变化，需重新测试")
+        baseline = original + b"".join(addition(r) for r in active(db, name))
+        require(before.read_bytes() == baseline, "原始快照不一致")
+        updated = baseline + addition(rule)
+        if action == "candidate":
+            (job / path.parent.name / "SKILL.md").write_bytes(updated)
+            return
+        require((work / "s1/SKILL.md").read_bytes() == updated, "候选与冻结规则不一致")
+
+        # 新旧版除待发布的提醒外必须一致，防止错误归因。
+        def files(group):
+            root = work / group
+            return {
+                f.relative_to(root): digest(f.read_bytes())
+                for f in root.rglob("*")
+                if f.is_file() and f != root / "SKILL.md"
+            }
+
+        require(files("s0") == files("s1"), "两版附带文件不同")
+        verify(work, read(job / "cases.json"))
+        if ":" in name or any((p / ".git").exists() for p in path.parents):
+            state = "overlay"
+        else:
+            replace(path, updated, original)
+            state = "applied"
+    db.execute("UPDATE jobs SET state=? WHERE id=?", (state, key))
+    db.executemany(
+        "UPDATE events SET done=1 WHERE id=?", [(i,) for i in json.loads(ids)]
+    )
+    print(state)
+
+
+def main():
+    """命令行入口，使用 SQLite 事务防止并发重复计数。"""
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="action", required=True)
+    for op, fields in {
+        "record": "name topic task kind summary",
+        "queue": "",
+        "history": "",
+        "tips": "name",
+        "start": "name topic tests rule",
+        "candidate": "id",
+        "publish": "id",
+        "discard": "id",
+        "rollback": "id",
+    }.items():
+        cmd = sub.add_parser(op)
+        for field in fields.split():
+            cmd.add_argument(field)
+    a = parser.parse_args()
+    ROOT.mkdir(mode=0o700, exist_ok=True)
+    with sqlite3.connect(ROOT / "events.db", timeout=15) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,name,topic,task,kind,summary,done DEFAULT 0,created DEFAULT CURRENT_TIMESTAMP,UNIQUE(name,topic,task))"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS jobs(id PRIMARY KEY,name,topic,ids,base,rule,state,created)"
+        )
+        db.execute("BEGIN IMMEDIATE")
+        if a.action == "record":
+            target(a.name)
+            require(
+                re.fullmatch("[a-z][a-z0-9-]{2,49}", a.topic)
+                and a.kind in ("correction", "failure", "success"),
+                "类别或主题无效",
+            )
+            # 成功案例仅作为回归参考，不计入失败阈值。
+            require(a.task.strip(), "任务标识不能为空")
+            # 同任务后续纠正可覆盖先前成功判断，已归档的失败不重复入队。
+            count = db.execute(
+                """INSERT INTO events(name,topic,task,kind,summary,done) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(name,topic,task) DO UPDATE SET
+                kind=excluded.kind, summary=excluded.summary, done=0
+                WHERE (events.kind='success' AND excluded.kind!='success')
+                OR (events.kind='failure' AND events.done=0 AND excluded.kind='correction')""",
+                (
+                    a.name,
+                    a.topic,
+                    digest(a.task.encode()),
+                    a.kind,
+                    safe_text(a.summary),
+                    int(a.kind == "success"),
+                ),
+            ).rowcount
+            print("recorded" if count else "duplicate")
+        elif a.action == "queue":
+            for row in db.execute(
+                "SELECT name,topic,sum(1-done),group_concat(kind||' '||summary,' | ') FROM events WHERE done=0 OR kind='success' GROUP BY name,topic HAVING sum(1-done)>0 ORDER BY 3 DESC"
+            ):
+                print(*row)
+        elif a.action == "tips":
+            print(*active(db, a.name), sep="\n")
+        elif a.action == "history":
+            for row in db.execute(
+                "SELECT id,name,topic,state,created,rule FROM jobs ORDER BY rowid DESC"
+            ):
+                print(*row)
+        elif a.action == "start":
+            start(db, a.name, a.topic, Path(a.tests), safe_text(a.rule))
+        else:
+            transition(db, a.action, a.id)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, sqlite3.Error) as error:
+        sys.exit(str(error))
