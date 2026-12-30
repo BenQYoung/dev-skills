@@ -160,6 +160,108 @@ def active(db, name):
     ]
 
 
+# 固定清单独立于插件缓存，文件缺失时必须报错，不能静默跳过回归。
+SUITES = {
+    "client-harness:flutter-figma-reproduce": "flutter-figma-reproduce",
+    "flutter-merge-into-host:flutter-merge-into-host": "flutter-merge-into-host",
+    "middleware-host-integration": "middleware-host-integration",
+    **{
+        f"middleware-skills:middleware-{part}": f"middleware-{part}"
+        for part in (
+            "ad",
+            "auth",
+            "base-pages",
+            "guide-sync",
+            "init",
+            "login",
+            "media-utils",
+            "network",
+            "push-tracking",
+            "routing",
+            "storage",
+            "ui-utils",
+            "update-analyze",
+            "vip-pay",
+            "webview-upgrade",
+        )
+    },
+}
+
+
+def validate_cases(cases, *, fixed):
+    """固定题独占 reg- 前缀。拒绝外部输入、空断言和开发题与留出题重叠。"""
+    require(isinstance(cases, list) and cases, "用例必须是非空数组")
+    seen = set()
+    prompts = set()
+    for case in cases:
+        require(isinstance(case, dict), "用例必须是对象")
+        key = case.get("id")
+        prompt = case.get("prompt")
+        checks = case.get("checks")
+        require(
+            isinstance(key, str)
+            and re.fullmatch(r"\w[\w.-]*", key)
+            and key not in seen
+            and key.startswith("reg-") == fixed,
+            "用例 ID 无效、重复或使用了保留前缀",
+        )
+        require(
+            isinstance(prompt, str)
+            and prompt.strip()
+            and prompt.strip() not in prompts,
+            "用例问题为空或重复",
+        )
+        require(
+            case.get("split") in ("dev", "holdout")
+            and not case.get("files")
+            and isinstance(checks, list)
+            and checks
+            and all(isinstance(c, str) and c.strip() for c in checks),
+            "用例分组、检查项或外部文件不合法",
+        )
+        seen.add(key)
+        prompts.add(prompt.strip())
+    require(
+        all(
+            sum(t["split"] == split for t in cases) >= 2 for split in ("dev", "holdout")
+        ),
+        "开发集和留出集各至少两条",
+    )
+
+
+def regression(name):
+    """按完整 Skill 标识匹配，避免同名插件误用其他测试集。"""
+    if name not in SUITES:
+        return []
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "regression"
+        / SUITES[name]
+        / "test-prompts.json"
+    )
+    cases = read(path)
+    validate_cases(cases, fixed=True)
+    return cases
+
+
+def check_suites():
+    """每周只做静态预检，不展示留出题，也不计入模型实跑。"""
+    total = 0
+    available = 0
+    for name in SUITES:
+        cases = regression(name)
+        total += len(cases)
+        dev = sum(c["split"] == "dev" for c in cases)
+        try:
+            target(name)
+            status = "已定位"
+            available += 1
+        except ValueError:
+            status = "目标不可用"
+        print(name, status, "dev", dev, "holdout", len(cases) - dev)
+    print(f"{len(SUITES)} 个目标，{available} 个可定位，共 {total} 条固定回归题")
+
+
 def start(db, name, topic, tests, rule):
     """冻结证据与原版，测试隔离副本，不在真实 Skill 上试错。"""
     path = target(name)
@@ -192,18 +294,13 @@ def start(db, name, topic, tests, rule):
         "该规则曾被驳回或撤销",
     )
     cases = read(tests)
+    validate_cases(cases, fixed=False)
+    fixed = regression(name)
+    cases.extend(fixed)
     require(
-        isinstance(cases, list)
-        and all(
-            isinstance(t, dict) and t.get("checks") and not t.get("files")
-            for t in cases
-        )
-        and all(
-            sum(t.get("split") == split for t in cases) >= 2
-            for split in ("dev", "holdout")
-        ),
-        "需要至少两条开发和两条留出用例，每条有检查项且不引用外部文件",
+        len({c["prompt"].strip() for c in cases}) == len(cases), "复现题与回归题重复"
     )
+    print("自动加入固定题", len(fixed))
     key = uuid.uuid4().hex
     job = ROOT / key
     job.mkdir()
@@ -317,7 +414,17 @@ def transition(db, action, key):
             }
 
         require(files("s0") == files("s1"), "两版附带文件不同")
-        verify(work, read(job / "cases.json"))
+        # 核对 Darwin 规范化后的实际计划，拒绝遗漏固定题或在验收前改题。
+        cases = read(job / "cases.json")
+        require(
+            read(work / "plan.json")["tests"] == [dict(t, files=[]) for t in cases],
+            "实验计划已变化",
+        )
+        require(
+            [t for t in cases if t["id"].startswith("reg-")] == regression(name),
+            "固定回归集已变化，需重新实验",
+        )
+        verify(work, cases)
         if (
             ":" in name
             or path.parent.parent.name == "subskills"
@@ -342,6 +449,7 @@ def main():
     for op, fields in {
         "record": "name topic task kind summary",
         "queue": "",
+        "suites": "",
         "history": "",
         "tips": "name",
         "start": "name topic tests rule",
@@ -354,6 +462,9 @@ def main():
         for field in fields.split():
             cmd.add_argument(field)
     a = parser.parse_args()
+    if a.action == "suites":
+        check_suites()
+        return
     ROOT.mkdir(mode=0o700, exist_ok=True)
     with sqlite3.connect(ROOT / "events.db", timeout=15) as db:
         db.execute(
