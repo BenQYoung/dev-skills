@@ -162,6 +162,35 @@ def active(db, name):
 
 # 固定清单独立于插件缓存，文件缺失时必须报错，不能静默跳过回归。
 SUITES = {
+    # 个人 Skill 与插件分开匹配，避免同名入口加载错误的回归集。
+    **{
+        key: key
+        for key in (
+            "mobile-ui-ux-design",
+            "ui-ux-pro-max",
+            "design-taste-frontend",
+            "huashu-design",
+            "impeccable",
+            "apple-design",
+            "journal-ui-check",
+            "break-ui",
+            "choreograph",
+            "gestures",
+            "interrupt-ui",
+            "find-animation-opportunities",
+            "emil-design-eng",
+        )
+    },
+    **{
+        f"client-harness:{key}": key
+        for key in (
+            "figma-flutter-pixel-diff",
+            "flutter-widget-tree-review",
+            "figma-prototype-to-flutter-animation",
+            "figma-flutter-align-table",
+        )
+    },
+    "figma:figma-use-motion": "figma-use-motion",
     "client-harness:flutter-figma-reproduce": "flutter-figma-reproduce",
     "flutter-merge-into-host:flutter-merge-into-host": "flutter-merge-into-host",
     "middleware-host-integration": "middleware-host-integration",
