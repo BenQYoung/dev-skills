@@ -1,4 +1,4 @@
 interface:
   display_name: "移动端 UI 与交互设计"
-  short_description: "自动选择设计与验收技能，按项目、品牌和平台学习已确认的设计偏好"
-  default_prompt: "使用 $mobile-ui-ux-design 按当前项目和已确认的偏好处理 UI 任务，保留原版还原约束。"
+  short_description: "统一调度移动端设计与工程验收，调用 Young 创作并管理个人审美偏好"
+  default_prompt: "用 $mobile-ui-ux-design 处理当前移动端 UI 任务，复用已确认的偏好，将原创部分交给 Design Young。"

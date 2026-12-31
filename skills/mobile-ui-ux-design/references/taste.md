@@ -1,6 +1,6 @@
 # 设计偏好的学习与调用
 
-借鉴 Emil Kowalski 的 [learn-taste](https://github.com/emilkowalski/skills/blob/main/skills/learn-taste/SKILL.md)。本入口独立实现本机保存，无需另装或调用上游技能。没有后台监听。
+借鉴 Emil Kowalski 的 [learn-taste](https://github.com/emilkowalski/skills/blob/main/skills/learn-taste/SKILL.md)。Mobile 与 Young 共用一套本机工具和 SQLite 库。没有后台监听。
 
 ## 先确定范围
 
@@ -18,15 +18,39 @@
 4. 普通反馈先完成当前任务。有值得复用的候选时，结尾简列编号、范围、规则、理由和冲突，未确认只留在对话。用户明确说“以后本项目都这样”“记住”且内容范围清晰，或确认对应候选后，直接保存，不重复问。仅确认无歧义的条目。说“这次例外”不改旧规则。要求替换或忘记时精确定位，经明确指示后执行。禁止根据短暂冲突清空旧偏好。
 5. 只保存简短设计规则，不存原始聊天、截图、账号、私有链接、用户数据或凭证。成功后复查并说明范围和变化。失败就说明未保存。用户要求盘点时检查重复与冲突，只展示所请求范围。
 
-## 本机工具
+## 同一任务只处理一次
 
-从当前技能目录调用 scripts/taste.py。以下仅为示例，替换为已核实的实际值，参数作为字面值安全传入。数据库位于 CODEX_HOME（默认 ~/.codex）下 mobile-ui-taste，内容为本机明文。项目路径规范化后分库，改名或新工作树默认分开；原路径换成其他产品时先停用该范围并核实。跨项目个人库单独查询。
+调用 Mobile 时，Mobile 在创作前查询，Young 只消费结果和提出候选。直接调用 Young 时，由 Young 使用同一个工具完成查询与确认后的保存。切换范围、写后复查或用户要求刷新时重新读取。两个入口都被点名时按 Mobile 的路径处理。以下命令在 mobile-ui-ux-design 目录运行，实际路径从已安装目录解析。使用参数数组或安全引用传入参数。
+
+### 设计前合并
+
+```sh
+python3 scripts/taste.py resolve --root "$APP_ROOT" --brand "$BRAND" --platform ios
+python3 scripts/taste.py resolve --personal --platform ios
+```
+
+二选一。第一条包括允许跨项目的个人规则，第二条只取个人库。无品牌或平台时省略相应参数。多平台分别查询，不能拿一端结果套另一端。只看某一主题可加 --topic。结果 effective 是本轮可用的规则，conflicts 是同主题同优先级但内容不同的候选。结果只传给本次任务中的设计步骤，避免把偏好原文嵌入公开产物。
+
+工具按精确主题合并。先看项目，再看个人；同库内品牌与平台组合优先，其次品牌或平台，最后不限维度。同级候选规则相同则复用，文字不同则保留双方供判断。冲突主题不自动回退到上层。语义相近但主题不同的规则仍要结合情景人工去重；不自行合并记录。项目明确要求和当前任务条件优先，临时覆盖不改存储。
+
+### 把反馈变成可复用的判断
+
+- 先查询已有主题，沿用稳定的「对象.维度」，例如「首页.操作布局」「弹层.关闭反馈」「长列表.信息密度」。同一主题只表达一个取舍。若规则只在特定场景成立，把场景写进主题或规则，避免误覆盖同范围的其他场景。
+- 例如用户说“第二张的间距舒服”，只在当前作品保留间距。若用户明确说“以后这个项目的设置页都用这种行距”，结合可核实的稿件提炼设置页间距，不能顺带保存颜色、插画或整套风格。只有确认跨项目复用才写个人库。
+- 正向偏好、避用项和例外都用具体描述。稳定案例编号可作为辅助，不能只写“第二版”。偏好整组时可交给 Young 的 --prefer 作同等条件下的优先项。只喜欢局部时，按该维度复核稿件，不给整组加权。只有明确避开整组时才传 --exclude。
+- 交付时仅在有影响时简述采用或暂时覆盖了哪条判断。普通反馈不要机械追问。写入仅凭用户明确授权，工具的 --confirmed 只代表调用者已核对授权。
+
+### 管理与版本
 
 ```sh
 python3 scripts/taste.py show --root "$APP_ROOT" --brand "$BRAND" --platform ios
-python3 scripts/taste.py show --personal --platform ios
-python3 scripts/taste.py save --root "$APP_ROOT" --brand "$BRAND" --platform ios --topic '素材面板.关闭反馈' --rule '快速关闭时保持当前位置连续过渡' --confirmed
-python3 scripts/taste.py forget --root "$APP_ROOT" --brand "$BRAND" --platform ios --topic '素材面板.关闭反馈' --expected 1 --confirmed
+python3 scripts/taste.py inspect --root "$APP_ROOT" --brand "$BRAND" --platform ios --topic '弹层.关闭反馈'
+python3 scripts/taste.py save --root "$APP_ROOT" --brand "$BRAND" --platform ios --topic '弹层.关闭反馈' --rule '关闭时从当前高度连续回落，减少动态效果时直接退出' --expected 0 --confirmed
+python3 scripts/taste.py forget --root "$APP_ROOT" --brand "$BRAND" --platform ios --topic '弹层.关闭反馈' --expected 1 --confirmed
 ```
 
-show 仅返回当前范围及库内适用的上层规则。空品牌或平台表示该维度不限，查询未指定维度时不会返回该维度的专属规则。save 可加 --reason。仅在明确确认后使用 --confirmed。新增默认期望版本 0，替换与撤销必须传入查询所得准确 revision 和原始范围。版本冲突时重新查询，不能盲目重试。撤销清空规则和理由，保留主题与版本用于防止旧会话覆盖。脚本不负责判断语义或用户授权。
+show 展示指定库内可适用的原始规则。inspect 只查指定库、品牌、平台、主题的精确记录，用于写前核对。不要把继承的偏好误当作本范围已有记录。个人范围用 --personal 替代 --root 和 --brand。save 支持可选 --reason，仅记录明确理由。
+
+新增、替换和忘记前核实原始范围。inspect 返回空列表才从版本 0 开始，否则 --expected 使用查到的 revision，包括已忘记的记录。忘记时清除规则与理由，只留主题、版本和范围用于阻止旧会话覆写。再次创建必须有新的明确意图。相同版本与内容重复保存返回 unchanged。遇到版本冲突先重新核对用户意图，不能盲重试。写后用 inspect 核实，再用 resolve 确认覆盖或回退结果；忘记某个项目偏好不会删除继承的个人偏好。
+
+本机明文数据位于 CODEX_HOME（默认 ~/.codex）下的 mobile-ui-taste。项目按规范化根路径分库，移动目录或更换工作树后默认分开。原路径换产品时先停用该范围并核实。只读查询不会新建空库。工具不可用时告知未读或未保存，不将偏好写到图库、项目或其他替代位置。
