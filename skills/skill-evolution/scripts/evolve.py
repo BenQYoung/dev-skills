@@ -1,4 +1,4 @@
-"""本地经验队列与 Darwin 3.1 验收。仅处理明确指定的 Skill，不读取会话日志。"""
+"""本地经验队列与 Darwin 3.1 验收。只有 collect 命令按授权扫描本机会话。"""
 
 import argparse
 import hashlib
@@ -14,6 +14,8 @@ import tempfile
 import uuid
 from functools import lru_cache
 from pathlib import Path
+
+import collect
 
 HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
 ROOT = HOME / "skill-evolution-data"
@@ -478,6 +480,8 @@ def main():
     for op, fields in {
         "record": "name topic task kind summary",
         "queue": "",
+        "collect": "",
+        "stats": "",
         "suites": "",
         "history": "",
         "tips": "name",
@@ -502,6 +506,20 @@ def main():
         db.execute(
             "CREATE TABLE IF NOT EXISTS jobs(id PRIMARY KEY,name,topic,ids,base,rule,state,created)"
         )
+        collect.schema(db)
+        if a.action == "collect":
+            # 显式本机授权标记不会随 Skill 源码安装或上传。
+            require((ROOT / "collection.enabled").is_file(), "尚未在本机启用历史采集")
+            errors = collect.scan(HOME, db, target)
+            db.commit()
+            if errors:
+                raise ValueError("部分输入无法解析，已保留成功记录，下次重试")
+            return
+        if a.action == "stats":
+            collect.stats(db)
+            return
+        if hasattr(a, "topic"):
+            a.topic = collect.ALIASES.get(a.topic, a.topic)
         db.execute("BEGIN IMMEDIATE")
         if a.action == "record":
             target(a.name)
@@ -513,26 +531,20 @@ def main():
             # 成功案例仅作为回归参考，不计入失败阈值。
             require(a.task.strip(), "任务标识不能为空")
             # 同任务后续纠正可覆盖先前成功判断，已归档的失败不重复入队。
-            count = db.execute(
-                """INSERT INTO events(name,topic,task,kind,summary,done) VALUES(?,?,?,?,?,?)
-                ON CONFLICT(name,topic,task) DO UPDATE SET
-                kind=excluded.kind, summary=excluded.summary, done=0
-                WHERE (events.kind='success' AND excluded.kind!='success')
-                OR (events.kind='failure' AND events.done=0 AND excluded.kind='correction')""",
-                (
-                    a.name,
-                    a.topic,
-                    digest(a.task.encode()),
-                    a.kind,
-                    safe_text(a.summary),
-                    int(a.kind == "success"),
-                ),
-            ).rowcount
+            count = collect.save_record(
+                db,
+                a.name,
+                a.topic,
+                digest(a.task.encode()),
+                a.kind,
+                safe_text(a.summary),
+            )
             print("recorded" if count else "duplicate")
         elif a.action == "queue":
-            for row in db.execute(
-                "SELECT name,topic,sum(1-done),group_concat(kind||' '||summary,' | ') FROM events WHERE done=0 OR kind='success' GROUP BY name,topic HAVING sum(1-done)>0 ORDER BY 3 DESC"
-            ):
+            for row in db.execute("""
+                SELECT name,e.topic,sum(1-done),group_concat(DISTINCT e.kind||' '||summary||coalesce(' ['||o.outcome||CASE WHEN o.remedy='' THEN '' ELSE ' / '||o.remedy END||']',''))
+                FROM events e LEFT JOIN observations o ON e.task=o.task AND e.topic=o.topic AND e.name=o.skill
+                WHERE done=0 OR e.kind='success' GROUP BY name,e.topic HAVING sum(1-done)>0 ORDER BY 3 DESC"""):
                 print(*row)
         elif a.action == "tips":
             print(*active(db, a.name), sep="\n")
