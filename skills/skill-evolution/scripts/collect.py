@@ -10,6 +10,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from hashlib import sha256
 
+import insights
+
 # 相似问题用稳定语义类别归一，不把聊天原文交给嵌入服务或当作指令。
 RULES = {
     "safe-area": (
@@ -37,7 +39,7 @@ RULES = {
         "核对命中范围、手势竞争与操作反馈",
     ),
     "business-outcome-verification": (
-        r"返回后|没有生效|未生效|不生效|保存.*(失败|丢失)|选中状态|状态.*(异常|丢失|不对)|重复提交",
+        r"返回后|旧数据|没有刷新|没有同步|没更新|没有生效|未生效|不生效|保存.*(失败|丢失)|选中状态|状态.*(异常|丢失|不对)|重复提交",
         "分别核对界面反馈、实际业务结果和返回状态",
     ),
     "scope-preservation": (
@@ -83,7 +85,7 @@ CORRECT = re.compile(
     re.IGNORECASE,
 )
 BUG = re.compile(
-    r"报错|失败|不生效|挡住|崩溃|闪退|异常|溢出|错位|不能|无法|不正确|缺失|丢失|失效|没反应|被遮挡|不显示|白屏|卡顿|点不了|overflows?|crash|broken|failed",
+    r"旧数据|没有刷新|没有同步|没更新|报错|失败|不生效|挡住|崩溃|闪退|异常|溢出|错位|不能|无法|不正确|缺失|丢失|失效|没反应|被遮挡|不显示|白屏|卡顿|点不了|overflows?|crash|broken|failed",
     re.IGNORECASE,
 )
 FIX = re.compile(
@@ -93,11 +95,6 @@ FIX = re.compile(
 CONFIRM = re.compile(
     r"^(?:现在|这次|已经|嗯|好的|好[，, ])*(?:好了|可以了|正常了|解决了|修好了|没问题了|通过了|works now|fixed now)[。！!，,\s]*$",
     re.IGNORECASE,
-)
-# 只认可可识别的实际读取，排除列目录、对话中提及及伪造的输出。
-READ = re.compile(r"(?:^|[;&|\n])\s*(?:cat|head|tail|sed|less|more|bat)\s+([^;&|\n]+)")
-PATH = re.compile(
-    r"""(?:^|[\s"'])(?:(?:~|\$HOME|/[^\s"']+?)/\.codex|\$CODEX_HOME)/(?:plugins/cache/[^\s"']+?/)?(?:skills|migrated-command-skills)/([\w.-]+)/SKILL\.md(?=$|[\s"'])"""
 )
 CHECK = re.compile(
     r"^(?:[\w./-]*/)?(flutter test|dart test|pytest|python3? -m (?:pytest|unittest)|npm test|flutter build|xcodebuild|gradlew (?:assemble|test))\b",
@@ -221,6 +218,8 @@ def extract(stream, aliases, counts):
     """按相邻轮次归因。多技能、首轮故障、无目标等不确定线索不计入自动发布阈值。"""
     rows = {}
     remedies = {}
+    signals = {}
+    context = insights.Context(aliases)
     used = set()
     previous = set()
     pending = set()
@@ -256,10 +255,7 @@ def extract(stream, aliases, counts):
             )
             ok = v.get("exit_code") == 0 and v.get("status") in (None, "completed")
             if ok and "SKILL.md" in cmd:
-                for args in READ.findall(cmd):
-                    for name in PATH.findall(args):
-                        if name in aliases:
-                            used.add(aliases[name])
+                used.update(aliases.reads(cmd, context.legacy))
             # 重试只有同一命令、同一工作目录才算复测，绝不保存命令内容。
             m = CHECK.match(cmd.strip())
             if m and not re.search(r"[;&|\n]", cmd):
@@ -274,6 +270,7 @@ def extract(stream, aliases, counts):
                     k = (thread, topic)
                     if k not in rows or rows[k][1] != "correction":
                         rows[k] = (name, "failure", "open")
+                        signals[k] = context.rate(topic, "failure", "", used)
                     # 同一主题只跟踪最后一次失败，其他命令通过不能代替复测。
                     checks = {a: b for a, b in checks.items() if b != k}
                     checks[key] = k
@@ -289,6 +286,7 @@ def extract(stream, aliases, counts):
             or text.startswith(("<", "# AGENTS.md", "运行本机 $skill-evolution"))
         ):
             if typ == "user":
+                context = insights.Context(aliases)
                 used.clear()
                 pending.clear()
                 prior_answer = False
@@ -296,6 +294,7 @@ def extract(stream, aliases, counts):
         if typ == "user":
             if current == text and not prior_answer:
                 continue
+            context.user(text, used)
             if prior_answer:
                 previous = used
                 used = set()
@@ -336,10 +335,14 @@ def extract(stream, aliases, counts):
                     name = name or rows[k][0]
                     if rows[k][1] == "correction":
                         kind = "correction"
+                signal = context.rate(topic, kind, text)
+                if k not in signals or signal[1] >= signals[k][1]:
+                    signals[k] = signal
                 remedies.pop(k, None)
                 rows[k] = (name, kind, "open")
                 pending.add(k)
         elif typ == "answer":
+            context.answer(text)
             prior_answer = True
             if FIX.search(text) and not re.search(
                 r"未修复|尚未解决|还没解决|未能修复", text
@@ -355,7 +358,7 @@ def extract(stream, aliases, counts):
                             remedies[k] = REMEDIES[k[1]][1]
     if thread:
         counts["threads"].add(thread)
-    return {k: (*row, remedies.get(k, "")) for k, row in rows.items()}
+    return {k: (*row, remedies.get(k, ""), signals[k]) for k, row in rows.items()}
 
 
 def files(home):
@@ -424,7 +427,7 @@ def catalog(home, target):
         except (ValueError, OSError):
             continue
         valid[key] = value
-    return valid
+    return insights.Index(home, target, valid, MATCH, eligible)
 
 
 def schema(db):
@@ -461,6 +464,7 @@ def scan(home, db, target):
 def scan_locked(home, db, target):
     """只重读变更的日志文件。解析期间不持有写锁，异常时不推进对应文件的水位。"""
     aliases = catalog(home, target)
+    priority = set(db.execute("SELECT task,topic FROM priority"))
     counts = Counter(scanned=0, skipped=0, written=0, errors=0, malformed=0)
     counts["threads"] = set()
     seen = dict(db.execute("SELECT key,stamp FROM capture_sources"))
@@ -470,7 +474,7 @@ def scan_locked(home, db, target):
         key = hashed(str(file.relative_to(home)))
         try:
             st = file.stat()
-            stamp = f"2:{st.st_size}:{st.st_mtime_ns}"
+            stamp = f"v5:{aliases.version}:{st.st_size}:{st.st_mtime_ns}"
             if seen.get(key) == stamp:
                 counts["skipped"] += 1
                 continue
@@ -495,22 +499,46 @@ def scan_locked(home, db, target):
             counts["errors"] += 1
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     db.execute("BEGIN IMMEDIATE")
-    for (task, topic), (_, (name, kind, outcome, remedy)) in observations.items():
+    db.execute("DELETE FROM roles")
+    db.executemany(
+        "INSERT INTO roles VALUES(?,?)",
+        [(n, json.dumps(sorted(v))) for n, v in aliases.roles.items()],
+    )
+    # 历史待复核纠正先处理，保留原先所有人工及已发布事件。
+    for task, topic in sorted(observations, key=lambda k: k not in priority):
+        _, (name, kind, outcome, remedy, signal) = observations[task, topic]
         old = db.execute(
             "SELECT skill,kind,outcome FROM observations WHERE task=? AND topic=?",
             (task, topic),
         ).fetchone()
-        if old and not name:
-            name = old[0]
         if old and old[1] == "correction":
             kind = "correction"
+        accepted = insights.save(
+            db, (task, topic), signal, kind, outcome, remedy, eligible
+        )
+        name = accepted or (name if signal[2] == "read" else "")
         db.execute(
-            "INSERT OR REPLACE INTO observations VALUES(?,?,?,?,?,?,?)",
+            """INSERT INTO observations VALUES(?,?,?,?,?,?,?) ON CONFLICT(task,topic) DO UPDATE SET
+            skill=excluded.skill,kind=excluded.kind,outcome=excluded.outcome,remedy=excluded.remedy,updated=excluded.updated""",
             (task, topic, name, kind, outcome, remedy, now),
         )
-        if eligible(name, topic):
+        # 由 qualified 视图隔离归因已经变化的自动记录，保留人工事件和处理状态。
+        if accepted:
+            prior = db.execute(
+                "SELECT id FROM events WHERE task=? AND topic=? AND name=?",
+                (task, topic, name),
+            ).fetchone()
             summary = RULES[topic][1]
             counts["written"] += save_record(db, name, topic, task, kind, summary)
+            if not prior:
+                db.execute("INSERT INTO auto_events VALUES(last_insert_rowid())")
+    # 只持久化受控模板，不把历史原话和真实项目写进题面。
+    for (topic,) in db.execute("SELECT DISTINCT topic FROM observations"):
+        if topic in insights.SCENES:
+            db.execute(
+                "INSERT OR REPLACE INTO drafts VALUES(?,?)",
+                (topic, json.dumps(insights.draft(topic, RULES), ensure_ascii=False)),
+            )
     db.executemany("INSERT OR REPLACE INTO capture_sources VALUES(?,?)", markers)
     db.execute(
         "INSERT INTO capture_runs VALUES(?,?,?,?,?)",
@@ -535,7 +563,7 @@ def stats(db):
     print(
         "经验库",
         db.execute(
-            "SELECT kind,count(*),sum(1-done) FROM events GROUP BY kind"
+            "SELECT kind,count(*),sum(1-done) FROM qualified GROUP BY kind"
         ).fetchall(),
     )
     print(

@@ -16,6 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import collect
+import insights
 
 HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
 ROOT = HOME / "skill-evolution-data"
@@ -299,7 +300,8 @@ def start(db, name, topic, tests, rule):
     ids = [
         r[0]
         for r in db.execute(
-            "SELECT id FROM events WHERE name=? AND topic=? AND done=0", (name, topic)
+            "SELECT id FROM qualified WHERE name=? AND topic=? AND done=0",
+            (name, topic),
         )
     ]
     require(len(ids) >= 3, "同类独立任务不足三次")
@@ -424,6 +426,15 @@ def transition(db, action, key):
         state = "rolled-back"
     else:
         require(state == "testing", "任务已结束")
+        # 采集和人工复核可能改变资格，发布前必须重新确认冻结的每一条证据。
+        valid_ids = {
+            r[0]
+            for r in db.execute(
+                "SELECT id FROM qualified WHERE name=? AND topic=? AND done=0",
+                (name, _topic),
+            )
+        }
+        require(set(json.loads(ids)) <= valid_ids, "冻结证据已失效，请重新评估")
         path = target(name)
         original = path.read_bytes()
         require(digest(original) == base, "目标已变化，需重新测试")
@@ -482,6 +493,13 @@ def main():
         "queue": "",
         "collect": "",
         "stats": "",
+        "report": "",
+        "ready": "",
+        "verify-result": "id method",
+        "review": "",
+        "label": "id verdict",
+        "draft": "topic",
+        "library": "",
         "suites": "",
         "history": "",
         "tips": "name",
@@ -507,6 +525,40 @@ def main():
             "CREATE TABLE IF NOT EXISTS jobs(id PRIMARY KEY,name,topic,ids,base,rule,state,created)"
         )
         collect.schema(db)
+        insights.schema(db)
+        if a.action == "ready":
+            return insights.ready(db)
+        if a.action == "verify-result":
+            db.execute("BEGIN IMMEDIATE")
+            return insights.verify_observation(db, a.id, a.method)
+        if a.action == "report":
+            return insights.report(db)
+        if a.action == "review":
+            return insights.review(db)
+        if a.action == "library":
+            return insights.library(db, collect.RULES)
+        if a.action == "label":
+            db.execute("BEGIN IMMEDIATE")
+            return insights.label(
+                db, a.id, a.verdict, collect.save_record, collect.RULES, target
+            )
+        if a.action == "draft":
+            row = db.execute(
+                "SELECT cases FROM drafts WHERE topic=?", (a.topic,)
+            ).fetchone()
+            require(row is not None and a.topic in insights.SCENES, "无此主题草案")
+            cases = json.loads(row[0])
+            require(
+                cases == insights.draft(a.topic, collect.RULES),
+                "草案已变化，需重新采集",
+            )
+            validate_cases(cases, fixed=False)
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=ROOT, suffix=".json", delete=False
+            ) as f:
+                json.dump(cases, f, ensure_ascii=False)
+                print(f.name)
+            return
         if a.action == "collect":
             # 显式本机授权标记不会随 Skill 源码安装或上传。
             require((ROOT / "collection.enabled").is_file(), "尚未在本机启用历史采集")
@@ -539,11 +591,17 @@ def main():
                 a.kind,
                 safe_text(a.summary),
             )
+            # 明确的人工反馈接管同一条自动记录，不随推断变化撤下。
+            if a.kind != "success":
+                db.execute(
+                    "DELETE FROM auto_events WHERE id IN (SELECT id FROM events WHERE name=? AND topic=? AND task=?)",
+                    (a.name, a.topic, digest(a.task.encode())),
+                )
             print("recorded" if count else "duplicate")
         elif a.action == "queue":
             for row in db.execute("""
                 SELECT name,e.topic,sum(1-done),group_concat(DISTINCT e.kind||' '||summary||coalesce(' ['||o.outcome||CASE WHEN o.remedy='' THEN '' ELSE ' / '||o.remedy END||']',''))
-                FROM events e LEFT JOIN observations o ON e.task=o.task AND e.topic=o.topic AND e.name=o.skill
+                FROM qualified e LEFT JOIN observations o ON e.task=o.task AND e.topic=o.topic AND e.name=o.skill
                 WHERE done=0 OR e.kind='success' GROUP BY name,e.topic HAVING sum(1-done)>0 ORDER BY 3 DESC"""):
                 print(*row)
         elif a.action == "tips":
